@@ -13,7 +13,8 @@ const log = (...a) => console.log('[GachaBot]', ...a);
 // KILL ANIMATIONS
 // ---------------------------------------------------------------------------
 
-if (!document.getElementById('gacha-no-anim')) {
+const addedStyle = !document.getElementById('gacha-no-anim');
+if (addedStyle) {
   document.head.insertAdjacentHTML('beforeend',
     `<style id="gacha-no-anim">
       *, *::before, *::after {
@@ -25,15 +26,16 @@ if (!document.getElementById('gacha-no-anim')) {
     </style>`);
 }
 
-window.requestAnimationFrame = cb => setTimeout(cb, 0);
+const originalAnimationFrame = window.requestAnimationFrame;
+const originalAlert = window.alert;
+const originalConfirm = window.confirm;
+const originalPrompt = window.prompt;
+const realNow = performance.now.bind(performance);
+const perfStart = realNow();
 
-const _perfStart = performance.now.bind(performance)();
-let _fakeTime = _perfStart;
-const _realNow = performance.now.bind(performance);
-performance.now = () => {
-  _fakeTime += (_realNow() - _perfStart) * 20;
-  return _fakeTime;
-};
+window.requestAnimationFrame = cb => setTimeout(cb, 0);
+// run the page clock at 20x so timer-driven animations finish sooner
+performance.now = () => perfStart + (realNow() - perfStart) * 20;
 
 // ---------------------------------------------------------------------------
 // SUPPRESS DIALOGS
@@ -47,31 +49,39 @@ window.prompt  = msg => { log('Prompt suppressed:', msg); return null; };
 // FETCH INTERCEPTOR
 // ---------------------------------------------------------------------------
 
-if (!window._gachaBotActive) {
-  window._gachaBotActive = true;
-  window._pullLog = [];
+// a later script can wrap fetch on top of this one, so the interceptor may
+// outlive its run. it only logs while its own run is the current one
+const runId = Symbol('gachaBotRun');
+window._gachaBotRunId = runId;
+window._pullLog = [];
+window._rarityCount = Object.create(null);
 
-  const _orig = window.fetch;
-  window.fetch = async (...args) => {
-    const res = await _orig(...args);
-    const url = (args[0]?.url ?? args[0]) + '';
+const originalFetch = window.fetch;
+const interceptedFetch = async (...args) => {
+  const res = await originalFetch(...args);
+  const url = (args[0]?.url ?? args[0]) + '';
 
-    if (/gacha|pack|draw|open|card|ad/i.test(url)) {
-      res.clone().json().then(d => {
-        window._pullLog.push({ url, d, ts: Date.now() });
-        if (d?.cards) {
-          const rarities = d.cards.map(c => c.rarity ?? c.rank ?? '?').join(', ');
-          log(url, '->', rarities);
-          triggerStateSync();
-        } else {
-          log(url, d);
-        }
-      }).catch(() => {});
-    }
+  if (window._gachaBotRunId === runId && /gacha|pack|draw|open|card|ad/i.test(url)) {
+    res.clone().json().then(d => {
+      window._pullLog.push({ url, d, ts: Date.now() });
+      if (window._pullLog.length > 500) window._pullLog.shift();
+      if (Array.isArray(d?.cards)) {
+        const rarities = d.cards.map(c => c?.rarity ?? c?.rank ?? '?').join(', ');
+        d.cards.forEach(c => {
+          const rarity = c?.rarity ?? c?.rank ?? '?';
+          window._rarityCount[rarity] = (window._rarityCount[rarity] ?? 0) + 1;
+        });
+        log(url, '->', rarities);
+        triggerStateSync();
+      } else {
+        log(url, d);
+      }
+    }).catch(() => {});
+  }
 
-    return res;
-  };
-}
+  return res;
+};
+window.fetch = interceptedFetch;
 
 // ---------------------------------------------------------------------------
 // STATE SYNC
@@ -146,8 +156,7 @@ function tryClickCloseAd() {
   const btn = [...document.querySelectorAll('button')]
     .find(b => b.textContent.trim().includes('Close Ad'));
   if (btn) {
-    btn.disabled = false;
-    btn.removeAttribute('disabled');
+    if (btn.disabled) return false;
     btn.click();
     log('Close Ad clicked');
     return true;
@@ -156,36 +165,39 @@ function tryClickCloseAd() {
 }
 
 async function watchAd() {
-  const adBtn = [...document.querySelectorAll('button')]
+  const findAdButton = () => [...document.querySelectorAll('button')]
     .find(b => b.textContent.trim().includes('Watch Ad to Refill'));
-  if (!adBtn) { log('No ad button found'); return false; }
+
+  // the button can render a moment after the count reaches 0
+  let adBtn = findAdButton();
+  for (let waited = 0; !adBtn && waited < 5000 && !window._botStop; waited += 500) {
+    await sleep(500);
+    adBtn = findAdButton();
+  }
+  if (!adBtn) {
+    if (!window._botStop) log('No ad button found');
+    return false;
+  }
 
   adBtn.click();
   log('Ad started');
 
-  // Poll for Close Ad every 500ms for up to 30s, click it whenever it appears
-  // regardless of disabled state
-  let elapsed = 0;
-  while (elapsed < 30000) {
+  // up to 30s for the ad to become closable, then 5s after closing for the refill
+  let deadline = Date.now() + 30000;
+  let closed = false;
+  while (Date.now() < deadline && !window._botStop) {
     await sleep(500);
-    elapsed += 500;
-    if (tryClickCloseAd()) break;
-  }
-
-  // If ad network was dead and no reward came, try reward endpoints directly
-  const lastLog = window._pullLog.at(-1);
-  const adRewarded = lastLog && /ad/i.test(lastLog.url) && Date.now() - lastLog.ts < 5000;
-  if (!adRewarded) {
-    for (const endpoint of ['/api/ad-reward', '/api/ad/reward', '/api/reward', '/api/pack/ad']) {
-      try {
-        const res = await fetch(endpoint, { method: 'POST' });
-        if (res.ok) { log('Reward via', endpoint, await res.json()); break; }
-      } catch {}
+    if (getPacksFromDOM()?.current > 0) {
+      // the site may credit the refill before the ad is closed
+      tryClickCloseAd();
+      return true;
+    }
+    if (!closed && tryClickCloseAd()) {
+      closed = true;
+      deadline = Date.now() + 5000;
     }
   }
-
-  await sleep(500);
-  return true;
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -196,8 +208,8 @@ function getPacksFromDOM() {
   const text = document.body.innerText;
   const patterns = [
     /本日のパック[：:\s]*(\d+)\s*[\/／]\s*(\d+)/,
-    /(\d+)\s*[\/／]\s*(\d+)/,
     /packs?[：:\s]*(\d+)\s*\/\s*(\d+)/i,
+    /(\d+)\s*[\/／]\s*(\d+)/,
   ];
   for (const p of patterns) {
     const m = text.match(p);
@@ -215,59 +227,64 @@ function getPacksFromDOM() {
 window._botStop = false;
 let pulls = 0;
 
-goToGachaTab();
-await sleep(400);
-
-while (!window._botStop) {
-  if (isOnResultsScreen()) await goBackToPacks();
-
-  const packs = getPacksFromDOM();
-  log(`pull #${pulls + 1} | packs: ${packs ? `${packs.current}/${packs.max}` : 'unknown'}`);
-
-  if (packs && packs.current <= 0) {
-    log('out of packs, watching ad...');
-    await watchAd();
-    await sleep(500);
-    continue;
-  }
-
-  if (!isOnPackScreen()) {
-    goToGachaTab();
-    await sleep(400);
-  }
-
-  const ok = await openPack();
-  if (!ok) { await sleep(500); continue; }
-
-  pulls++;
-  await sleep(300);
-}
-
-window._gachaBotRunning = false;
-
-// ---------------------------------------------------------------------------
-// CONTROLS
-// ---------------------------------------------------------------------------
-
 window.gachaStop = () => {
   window._botStop = true;
-  window._gachaBotRunning = false;
-  log('stopped');
+  log('stopping');
 };
 
 window.gachaStats = () => {
-  log('total pulls:', pulls);
-  const rarityCount = {};
-  window._pullLog.forEach(p => p.d?.cards?.forEach(c => {
-    const r = c.rarity ?? c.rank ?? '?';
-    rarityCount[r] = (rarityCount[r] ?? 0) + 1;
-  }));
-  log('rarity breakdown:', rarityCount);
+  log('pack clicks:', pulls);
+  log('rarity breakdown:', window._rarityCount);
 };
 
 window.gachaDumpLast = () => log('last API response:', window._pullLog?.at(-1)?.d);
 
-log('bot started — gachaStop() | gachaStats() | gachaDumpLast()');
+log('bot started: gachaStop() | gachaStats() | gachaDumpLast()');
+
+try {
+  goToGachaTab();
+  await sleep(400);
+
+  while (!window._botStop) {
+    if (isOnResultsScreen()) await goBackToPacks();
+    if (window._botStop) break;
+
+    const packs = getPacksFromDOM();
+    log(`pull #${pulls + 1} | packs: ${packs ? `${packs.current}/${packs.max}` : 'unknown'}`);
+
+    if (packs && packs.current <= 0) {
+      log('out of packs, watching ad...');
+      if (!await watchAd()) {
+        if (!window._botStop) log('no refill detected, stopping');
+        break;
+      }
+      continue;
+    }
+
+    if (!isOnPackScreen()) {
+      goToGachaTab();
+      await sleep(400);
+    }
+
+    if (window._botStop) break;
+    const ok = await openPack();
+    if (!ok) { await sleep(500); continue; }
+
+    pulls++;
+    await sleep(300);
+  }
+} finally {
+  window._gachaBotRunning = false;
+  window.requestAnimationFrame = originalAnimationFrame;
+  // keep the time already gained so page timers never see the clock go backwards
+  const gained = performance.now() - realNow();
+  performance.now = () => realNow() + gained;
+  window.alert = originalAlert;
+  window.confirm = originalConfirm;
+  window.prompt = originalPrompt;
+  if (window._gachaBotRunId === runId) window._gachaBotRunId = null;
+  if (window.fetch === interceptedFetch) window.fetch = originalFetch;
+  if (addedStyle) document.getElementById('gacha-no-anim')?.remove();
+}
 
 })();
-
