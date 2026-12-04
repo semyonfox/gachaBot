@@ -2,4 +2,4 @@
 
 attribution: off
 
-`wikigacha-bot.js` is a single console script for wikigacha.com. `README.md` documents how to run it and must match the script.
+Update README.md with any behaviour change to `wikigacha-bot.js`. CI checks its commands and selectors.
